@@ -11895,6 +11895,15 @@ Object.assign(window.TU, {
 window.BLOCK_LIGHT = BLOCK_LIGHT;
 window.BLOCK_COLOR = BLOCK_COLOR;
 window.BLOCK_HARDNESS = BLOCK_HARDNESS;
+// [Phase3-fix] Late-binding BlockRegistry registration: BLOCK is now defined
+// The early auto-registration at line ~5373 runs before BLOCK exists, so we register here.
+if (window.TU && window.TU.BlockRegistry && typeof BLOCK !== "undefined" && BLOCK) {
+  for (const key in BLOCK) {
+    if (Object.prototype.hasOwnProperty.call(BLOCK, key)) {
+      window.TU.BlockRegistry.register(key, BLOCK[key]);
+    }
+  }
+}
 /**
  * @class NoiseGenerator
  * @description Perlin noise generator with fade LUT optimization for terrain generation.
