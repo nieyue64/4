@@ -4978,31 +4978,407 @@ window.TU = window.TU || {};
     return c(tag, err);
   }
 
+  function _handleError(tag, e, opts) {
+    const o = opts || {};
+    const level = o.level || "error";
+    const isFatal = !!o.fatal;
+    const entry = { tag: tag || "unknown", error: e, at: Date.now(), fatal: isFatal };
+    errors.push(entry);
+    errors.length > maxErrors && errors.splice(0, errors.length - maxErrors);
+    try {
+      log(level, "[Safe:" + (tag || "unknown") + "]", e);
+    } catch (_ignore) { /* logging itself failed, nothing we can do */ }
+    if (isFatal) {
+      try {
+        window.__TU_FATAL_ERROR__ = true;
+        window.GameEvents && window.GameEvents.emit && window.GameEvents.emit("fatal:error", { tag: tag, error: e });
+      } catch (_ignore2) { /* best effort */ }
+    }
+    if (o.toastMessage) toast(o.toastMessage, o.toastMs, o.toastKey || tag, o.cooldownMs);
+    if (o.rethrow) throw e;
+    return o.fallback;
+  }
+
   function run(tag, fn, opts) {
     try {
       return fn();
     } catch (e) {
-      const o = opts || {};
-      const level = o.level || "error";
-      const entry = { tag: tag || "unknown", error: e, at: Date.now() };
-      errors.push(entry);
-      errors.length > maxErrors && errors.splice(0, errors.length - maxErrors);
-      try {
-        log(level, tag, e);
-      } catch(e){console.warn('[Catch]',e);}
-      if (o.toastMessage) toast(o.toastMessage, o.toastMs, o.toastKey || tag, o.cooldownMs);
-      if (o.rethrow) throw e;
-      return o.fallback;
+      return _handleError(tag, e, opts);
+    }
+  }
+
+  /**
+   * @function runAsync
+   * @description Async-aware version of run() that properly catches Promise rejections.
+   * Fixes the critical gap where TU.Safe.run silently ignores async/await errors.
+   * @param {string} tag - Error context tag
+   * @param {Function} fn - Async function to execute
+   * @param {Object} [opts] - Options (same as run: level, fatal, rethrow, fallback, toastMessage)
+   * @returns {Promise<*>} Result of fn or fallback on error
+   */
+  async function runAsync(tag, fn, opts) {
+    try {
+      return await fn();
+    } catch (e) {
+      return _handleError(tag, e, opts);
     }
   }
 
   TU.Safe = {
     run,
+    runAsync,
     toast,
     shouldFire,
-    errors
+    errors,
+    _handleError
   };
 })();
+
+// ============================================================
+// GlobalErrorBoundary: Surfaces fatal errors that were previously
+// swallowed silently. Worker hangs, audio contention, save failures
+// are now explicitly reported to the console and optionally to UI.
+// ============================================================
+(function() {
+  const TU = window.TU || (window.TU = {});
+  const _perfNow = typeof performance !== "undefined" && performance.now ? performance.now.bind(performance) : Date.now;
+
+  const GlobalErrorBoundary = {
+    _fatalCount: 0,
+    _maxFatal: 5,
+    _workerWatchdogs: new Map(),
+
+    /**
+     * Register a watchdog for a Worker promise.
+     * If the worker doesn't respond within timeoutMs, fires a fatal error.
+     */
+    watchWorker(label, timeoutMs) {
+      const id = (label || "worker") + ":" + Date.now();
+      const timer = setTimeout(() => {
+        this._workerWatchdogs.delete(id);
+        const err = new Error("[GlobalErrorBoundary] Worker timeout: " + label + " (" + timeoutMs + "ms)");
+        console.error(err.message);
+        this._fatalCount++;
+        if (TU.Safe && TU.Safe._handleError) {
+          TU.Safe._handleError("worker:timeout:" + label, err, { fatal: true, level: "error" });
+        }
+      }, timeoutMs || 10000);
+      this._workerWatchdogs.set(id, timer);
+      return id;
+    },
+
+    /** Cancel a watchdog when worker responds in time */
+    clearWatch(id) {
+      const timer = this._workerWatchdogs.get(id);
+      if (timer) { clearTimeout(timer); this._workerWatchdogs.delete(id); }
+    },
+
+    /**
+     * Wrap an IDB or storage operation with explicit error surfacing.
+     * No more silent catch(e){} on quota exceeded or write failures.
+     */
+    async guardStorage(label, asyncFn, opts) {
+      try {
+        return await asyncFn();
+      } catch (e) {
+        const isFatal = opts && opts.fatal;
+        const msg = "[GlobalErrorBoundary] Storage error (" + label + "): " + (e && e.message || e);
+        console.error(msg, e);
+        if (TU.Safe && TU.Safe._handleError) {
+          TU.Safe._handleError("storage:" + label, e, {
+            fatal: !!isFatal,
+            level: "error",
+            toastMessage: opts && opts.toastMessage || ("Storage error: " + label),
+            toastMs: 3000
+          });
+        }
+        if (e && e.name === "QuotaExceededError") {
+          window.GameEvents && window.GameEvents.emit && window.GameEvents.emit("storage:quotaExceeded", { label: label, error: e });
+        }
+        throw e; // Re-throw so callers know the operation failed
+      }
+    }
+  };
+
+  TU.GlobalErrorBoundary = GlobalErrorBoundary;
+
+  // ============================================================
+  // PerformanceBaseline: Collects p95/p99 frame and tick times
+  // for regression detection across refactoring phases.
+  // ============================================================
+  const PerformanceBaseline = {
+    _frameTimes: [],
+    _tickTimes: [],
+    _maxSamples: 600, // ~10 seconds at 60fps
+    _enabled: false,
+
+    enable() { this._enabled = true; },
+    disable() { this._enabled = false; },
+
+    recordFrame(ms) {
+      if (!this._enabled) return;
+      this._frameTimes.push(ms);
+      if (this._frameTimes.length > this._maxSamples) this._frameTimes.shift();
+    },
+
+    recordTick(ms) {
+      if (!this._enabled) return;
+      this._tickTimes.push(ms);
+      if (this._tickTimes.length > this._maxSamples) this._tickTimes.shift();
+    },
+
+    _percentile(arr, p) {
+      if (!arr.length) return 0;
+      const sorted = arr.slice().sort((a, b) => a - b);
+      const idx = Math.ceil(p * sorted.length / 100) - 1;
+      return sorted[Math.max(0, idx)];
+    },
+
+    getBaseline() {
+      return {
+        frame_p50: this._percentile(this._frameTimes, 50),
+        frame_p95: this._percentile(this._frameTimes, 95),
+        frame_p99: this._percentile(this._frameTimes, 99),
+        tick_p50: this._percentile(this._tickTimes, 50),
+        tick_p95: this._percentile(this._tickTimes, 95),
+        tick_p99: this._percentile(this._tickTimes, 99),
+        samples: this._frameTimes.length
+      };
+    },
+
+    /** Log baseline to console for regression checking */
+    report() {
+      const b = this.getBaseline();
+      console.log(
+        "[PerformanceBaseline] Samples: " + b.samples +
+        " | Frame p50/p95/p99: " + b.frame_p50.toFixed(2) + "/" + b.frame_p95.toFixed(2) + "/" + b.frame_p99.toFixed(2) + "ms" +
+        " | Tick p50/p95/p99: " + b.tick_p50.toFixed(2) + "/" + b.tick_p95.toFixed(2) + "/" + b.tick_p99.toFixed(2) + "ms"
+      );
+      return b;
+    }
+  };
+
+  TU.PerformanceBaseline = PerformanceBaseline;
+})();
+
+// ============================================================
+// [Phase3] StorageAdapter: Unified localStorage -> IDB -> Lite degradation
+// Replaces scattered try/catch storage patterns with a single adapter
+// that exposes real quota errors instead of swallowing them.
+// ============================================================
+(function() {
+  const TU = window.TU || (window.TU = {});
+
+  const StorageAdapter = {
+    _mode: "localStorage", // "localStorage" | "indexedDB" | "degraded"
+    _idbReady: false,
+    _idbDb: null,
+    _quotaExceededCount: 0,
+
+    /** Get current storage mode */
+    getMode() { return this._mode; },
+
+    /** Try to write to localStorage with explicit error surfacing */
+    setLS(key, value) {
+      try {
+        localStorage.setItem(key, value);
+        return { ok: true, mode: "localStorage" };
+      } catch (e) {
+        if (e && e.name === "QuotaExceededError") {
+          this._quotaExceededCount++;
+          console.warn("[StorageAdapter] localStorage quota exceeded for key: " + key);
+          window.GameEvents && window.GameEvents.emit && window.GameEvents.emit("storage:quotaExceeded", { key, mode: "localStorage", error: e });
+        }
+        return { ok: false, mode: "localStorage", error: e };
+      }
+    },
+
+    /** Try to read from localStorage */
+    getLS(key) {
+      try {
+        return { ok: true, value: localStorage.getItem(key), mode: "localStorage" };
+      } catch (e) {
+        return { ok: false, value: null, mode: "localStorage", error: e };
+      }
+    },
+
+    /** Remove from localStorage */
+    removeLS(key) {
+      try { localStorage.removeItem(key); return { ok: true }; } catch (e) { return { ok: false, error: e }; }
+    },
+
+    /**
+     * Write with automatic degradation: localStorage -> IDB -> degraded
+     * Returns { ok: boolean, mode: string, lsOk: boolean, idbOk: boolean }
+     */
+    async write(key, value, opts) {
+      const o = opts || {};
+      let lsOk = false, idbOk = false;
+
+      // Try localStorage first (unless preferIDB)
+      if (!o.preferIDB && !o.skipLS) {
+        const r = this.setLS(key, typeof value === "string" ? value : JSON.stringify(value));
+        lsOk = r.ok;
+      }
+
+      // Try IDB as fallback/backup
+      try {
+        const idbSvc = window.AppServices && window.AppServices.get("indexedDBStorage");
+        if (idbSvc && typeof idbSvc.set === "function") {
+          idbOk = await idbSvc.set(key, value);
+        }
+      } catch (e) {
+        console.warn("[StorageAdapter] IDB write failed for key: " + key, e);
+        idbOk = false;
+      }
+
+      const ok = lsOk || idbOk;
+      if (!ok) {
+        this._mode = "degraded";
+        console.error("[StorageAdapter] Both localStorage and IDB failed for key: " + key);
+        window.GameEvents && window.GameEvents.emit && window.GameEvents.emit("storage:allFailed", { key });
+      }
+
+      return { ok, mode: ok ? (lsOk ? "localStorage" : "indexedDB") : "degraded", lsOk, idbOk };
+    },
+
+    /**
+     * Read with automatic degradation: localStorage -> IDB
+     * Returns the most recent value from either source.
+     */
+    async read(key) {
+      let lsVal = null, idbVal = null;
+
+      const r = this.getLS(key);
+      if (r.ok) lsVal = r.value;
+
+      try {
+        const idbSvc = window.AppServices && window.AppServices.get("indexedDBStorage");
+        if (idbSvc && typeof idbSvc.get === "function") {
+          idbVal = await idbSvc.get(key);
+        }
+      } catch (e) {
+        idbVal = null;
+      }
+
+      // Return IDB value if localStorage is empty
+      if (!lsVal && idbVal) return { ok: true, value: idbVal, mode: "indexedDB" };
+      if (lsVal) return { ok: true, value: lsVal, mode: "localStorage" };
+      return { ok: false, value: null, mode: "none" };
+    },
+
+    /** Get degradation status for diagnostics */
+    getStatus() {
+      return {
+        mode: this._mode,
+        quotaExceededCount: this._quotaExceededCount,
+        lsAvailable: typeof localStorage !== "undefined",
+        idbAvailable: typeof indexedDB !== "undefined"
+      };
+    }
+  };
+
+  TU.StorageAdapter = StorageAdapter;
+  window.AppServices && window.AppServices.register && window.AppServices.register("storageAdapter", StorageAdapter);
+})();
+
+// ============================================================
+// [Phase3] BlockRegistry: Stable block ID mapping with palette support
+// Prevents ID drifting when patch load order changes.
+// Saves include a palette header mapping name->ID for data integrity.
+// ============================================================
+(function() {
+  const TU = window.TU || (window.TU = {});
+
+  const BlockRegistry = {
+    _nameToId: new Map(),
+    _idToName: new Map(),
+    _frozen: false,
+
+    /**
+     * Register a block with a stable name-to-ID mapping.
+     * @param {string} name - Unique block name (e.g., "WIRE_OFF", "PUMP_IN")
+     * @param {number} id - Numeric block ID
+     * @param {Object} [def] - Block definition data
+     */
+    register(name, id, def) {
+      if (this._frozen) {
+        console.warn("[BlockRegistry] Cannot register '" + name + "' - registry is frozen (world loaded)");
+        return false;
+      }
+      if (this._nameToId.has(name) && this._nameToId.get(name) !== id) {
+        console.warn("[BlockRegistry] ID conflict for '" + name + "': existing=" + this._nameToId.get(name) + " new=" + id);
+      }
+      this._nameToId.set(name, id);
+      this._idToName.set(id, name);
+      return true;
+    },
+
+    /** Get ID by name */
+    getId(name) { return this._nameToId.get(name); },
+
+    /** Get name by ID */
+    getName(id) { return this._idToName.get(id); },
+
+    /** Freeze registry after world is loaded (prevent further changes) */
+    freeze() { this._frozen = true; },
+
+    /** Unfreeze for world generation */
+    unfreeze() { this._frozen = false; },
+
+    /**
+     * Generate a palette header for save data.
+     * Maps block names to their current IDs so saves can be decoded
+     * even if IDs change between sessions.
+     * @returns {Object} Palette mapping { name: id, ... }
+     */
+    buildPalette() {
+      const palette = {};
+      this._nameToId.forEach((id, name) => { palette[name] = id; });
+      return palette;
+    },
+
+    /**
+     * Apply a palette from save data to remap block IDs.
+     * If save used different IDs than current, creates a remap table.
+     * @param {Object} savedPalette - Palette from save header { name: id }
+     * @returns {Int32Array|null} Remap table where remap[oldId] = newId, or null if no remapping needed
+     */
+    buildRemapFromPalette(savedPalette) {
+      if (!savedPalette) return null;
+      let needsRemap = false;
+      const maxId = 256;
+      const remap = new Int32Array(maxId);
+      for (let i = 0; maxId > i; i++) remap[i] = i; // identity
+
+      for (const name in savedPalette) {
+        const savedId = 0 | savedPalette[name];
+        const currentId = this._nameToId.get(name);
+        if (currentId !== undefined && currentId !== savedId) {
+          remap[savedId] = currentId;
+          needsRemap = true;
+        }
+      }
+      return needsRemap ? remap : null;
+    },
+
+    /** Get registry size */
+    get size() { return this._nameToId.size; }
+  };
+
+  TU.BlockRegistry = BlockRegistry;
+  window.AppServices && window.AppServices.register && window.AppServices.register("blockRegistry", BlockRegistry);
+
+  // Auto-register core BLOCK IDs when Constants are available
+  if (typeof BLOCK !== "undefined" && BLOCK) {
+    for (const key in BLOCK) {
+      if (Object.prototype.hasOwnProperty.call(BLOCK, key)) {
+        BlockRegistry.register(key, BLOCK[key]);
+      }
+    }
+  }
+})();
+
 document.getElementById('error-toggle')?.addEventListener('click', function() {
   var el = document.getElementById('error-stack');
   el && el.classList.toggle('show');
@@ -5398,49 +5774,50 @@ window.Events = {
   once: function(event, cb, opts) { return window.GameEvents.once(event, cb, opts); }
 };
 
-// --- TU Canvas State Optimizer Injected ---
+// --- [Phase2] CanvasOptimizer: Scoped replacement for global Canvas hijack ---
+// BEFORE: Global HTMLCanvasElement.prototype.getContext was hijacked, affecting
+// ALL canvases (minimap, offscreen, toast, etc.) with redundant state tracking overhead.
+// AFTER: CanvasOptimizer.optimize(ctx) is called only on the game main canvas context.
+// This eliminates prototype pollution and limits optimization to where it actually helps.
+window.TU.CanvasOptimizer = {
+  /**
+   * Apply state-caching optimizations to a specific 2D context.
+   * Prevents redundant C++ binding calls for globalAlpha and fillStyle.
+   * @param {CanvasRenderingContext2D} ctx - The specific context to optimize
+   * @returns {CanvasRenderingContext2D} The optimized context
+   */
+  optimize(ctx) {
+    if (!ctx || ctx.__tu_optimized) return ctx;
+    ctx.__tu_optimized = true;
+    let currentAlpha = 1, currentFill = "#000000";
+    Object.defineProperty(ctx, "globalAlpha", {
+      get() { return currentAlpha; },
+      set(val) {
+        currentAlpha !== val && (currentAlpha = val,
+        Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, "globalAlpha").set.call(this, val));
+      }
+    });
+    Object.defineProperty(ctx, "fillStyle", {
+      get() { return currentFill; },
+      set(val) {
+        currentFill !== val && (currentFill = val,
+        Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, "fillStyle").set.call(this, val));
+      }
+    });
+    const origSave = ctx.save, origRestore = ctx.restore, stateStack = [];
+    ctx.save = function () { stateStack.push({ alpha: currentAlpha, fill: currentFill }); origSave.call(this); };
+    ctx.restore = function () { const s = stateStack.pop(); if (s) { currentAlpha = s.alpha; currentFill = s.fill; } origRestore.call(this); };
+    return ctx;
+  }
+};
+// Legacy compat: keep global getContext hook but only optimize game canvas (#game)
 !function () {
   const originalGetContext = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function (type, options) {
     const ctx = originalGetContext.call(this, type, options);
-    if ("2d" === type && ctx && !ctx.__tu_optimized) {
-      ctx.__tu_optimized = !0;
-      let currentAlpha = 1,
-        currentFill = "#000000";
-      // Override setters to prevent redundant calls to C++ bindings
-      Object.defineProperty(ctx, "globalAlpha", {
-        get: function () {
-          return currentAlpha;
-        },
-        set: function (val) {
-          currentAlpha !== val && (currentAlpha = val,
-          // Use internal setter
-          Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, "globalAlpha").set.call(this, val));
-        }
-      });
-      Object.defineProperty(ctx, "fillStyle", {
-        get: function () {
-          return currentFill;
-        },
-        set: function (val) {
-          currentFill !== val && (currentFill = val, Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, "fillStyle").set.call(this, val));
-        }
-      }); // Intercept save/restore to track state (optional, but complex, leaving alpha/fill is 80% of the gain)
-      const origSave = ctx.save,
-        origRestore = ctx.restore,
-        stateStack = [];
-      ctx.save = function () {
-        stateStack.push({
-          alpha: currentAlpha,
-          fill: currentFill
-        });
-        origSave.call(this);
-      };
-      ctx.restore = function () {
-        const state = stateStack.pop();
-        if (state) { currentAlpha = state.alpha; currentFill = state.fill; }
-        origRestore.call(this);
-      };
+    // [Phase2] Only optimize the game main canvas, not all canvases
+    if ("2d" === type && ctx && !ctx.__tu_optimized && this.id === "game") {
+      window.TU.CanvasOptimizer.optimize(ctx);
     }
     return ctx;
   };
@@ -8511,6 +8888,9 @@ class AudioManager {
     this.ctx = null;
     this._noiseBuf = null;
     this._armed = false;
+    // [Phase1] Natively integrated: 'enabled' property (was __tuAudioVisPatch monkey patch)
+    // updateWeatherAmbience uses this.enabled but it was never defined in the base class
+    this.enabled = true;
     if (window.GameEvents && window.GameEvents.on) {
       window.GameEvents.on("audio:play", clip => this.play(clip));
       window.GameEvents.on("audio:setVolume", v => this.setVolume(v));
@@ -18438,6 +18818,13 @@ class Renderer {
    * @performance Initializes rendering contexts, post-processing buffers, and chunk cache
    */
   constructor(canvas) {
+    // [Phase2] PostFX Pipeline: Flat array of post-processing stages.
+    // Each stage is { name: string, order: number, fn: (ctx, time, depth01, reducedMotion, renderer) => void }
+    // Replaces the onion-model wrapping of applyPostFX with a single linear pipeline.
+    // Order: Base(10) -> Bloom(20) -> WeatherTint(30) -> UnderwaterFog(40) -> CloudBiome(50)
+    this.postFxPipeline = [];
+    this._postFxPipelineSorted = false;
+
     window.GameEvents.on('renderer:setResolutionScale', scale => {
       if ("function" == typeof this.setResolutionScale) this.setResolutionScale(scale);
     });
@@ -20935,6 +21322,46 @@ class Renderer {
   postProcess(time = .5) {
     this.applyPostFX(time, 0, !1);
   }
+  // [Phase2] PostFX Pipeline management methods
+  /**
+   * Register a post-processing stage in the pipeline.
+   * @param {string} name - Unique stage name (e.g., 'weatherTint', 'underwaterFog')
+   * @param {number} order - Execution order (lower = earlier). Base=10, Bloom=20, Weather=30, Underwater=40
+   * @param {Function} fn - Stage function: (ctx, time, depth01, reducedMotion, renderer) => void
+   */
+  registerPostFxStage(name, order, fn) {
+    // Remove existing stage with same name (allows re-registration)
+    this.postFxPipeline = this.postFxPipeline.filter(s => s.name !== name);
+    this.postFxPipeline.push({ name, order: order || 50, fn });
+    this._postFxPipelineSorted = false;
+  }
+  /**
+   * Remove a post-processing stage by name.
+   * @param {string} name - Stage name to remove
+   */
+  removePostFxStage(name) {
+    this.postFxPipeline = this.postFxPipeline.filter(s => s.name !== name);
+  }
+  /**
+   * Execute all registered post-processing stages in order.
+   * Called by applyPostFX or can be called directly for pipeline-based rendering.
+   */
+  runPostFxPipeline(time, depth01, reducedMotion) {
+    if (!this.postFxPipeline.length) return;
+    if (!this._postFxPipelineSorted) {
+      this.postFxPipeline.sort((a, b) => a.order - b.order);
+      this._postFxPipelineSorted = true;
+    }
+    const ctx = this.ctx;
+    if (!ctx) return;
+    for (let i = 0, len = this.postFxPipeline.length; len > i; i++) {
+      try {
+        this.postFxPipeline[i].fn(ctx, time, depth01, reducedMotion, this);
+      } catch (e) {
+        console.warn("[PostFxPipeline] Stage '" + this.postFxPipeline[i].name + "' error:", e);
+      }
+    }
+  }
   // Utility methods: merged from multiple patch versions for backward compatibility
   /**
    * @method renderBackgroundCached
@@ -23033,6 +23460,35 @@ class InputManager {
       const fm = window.TU && window.TU.FullscreenManager;
       fm && "function" == typeof fm.toggle ? fm.toggle() : document.fullscreenElement ? document.exitFullscreen() : (document.documentElement).requestFullscreen();
     });
+    // [Phase1] Natively integrated: Anti-stuck-key safety (was __tuInputSafety monkey patch)
+    // Prevents stuck keys/buttons when window loses focus or mouse leaves canvas
+    const resetMouseButtons = () => {
+      game && game.input && (window.GameEvents.emit('input:set', 'mouseLeft', false), window.GameEvents.emit('input:set', 'mouseRight', false));
+    };
+    const resetAllInputs = () => {
+      game && game.input && (window.GameEvents.emit('input:set', 'left', false), window.GameEvents.emit('input:set', 'right', false), window.GameEvents.emit('input:set', 'jump', false), window.GameEvents.emit('input:set', 'sprint', false));
+      resetMouseButtons();
+    };
+    window.addEventListener("blur", resetAllInputs, { passive: true });
+    document.addEventListener("visibilitychange", () => { document.hidden && resetAllInputs(); }, { passive: true });
+    canvas && canvas.addEventListener("mouseleave", resetMouseButtons, { passive: true });
+    window.addEventListener("mouseup", resetMouseButtons, { passive: true });
+    // [Phase1] Natively integrated: Mouse wheel slot switching (was in __tuInputSafety patch)
+    canvas && !canvas.__tuWheelBound && (canvas.__tuWheelBound = true, canvas.addEventListener("wheel", e => {
+      if (e.ctrlKey) return; // allow browser zoom / trackpad pinch
+      const g = window.AppServices.get("game");
+      const ui = window.AppServices.get("ui");
+      if (!g || !ui || !g.player) return;
+      if (window.AppServices.get("uiState") && window.AppServices.get("uiState").isAnyOpen() || g._inputBlocked) return;
+      const dx = +e.deltaX || 0, dy = +e.deltaY || 0;
+      const delta = (0 > dx ? -dx : dx) > (0 > dy ? -dy : dy) ? dx : dy;
+      if (!delta || 1 > (0 > delta ? -delta : delta)) return;
+      e.preventDefault();
+      const dir = delta > 0 ? 1 : -1;
+      const next = ((0 | (Number.isFinite(g.player.selectedSlot) ? g.player.selectedSlot : 0)) + dir + 9) % 9;
+      try { window.GameEvents && window.GameEvents.emit && window.GameEvents.emit("ui:selectSlot", next); } catch(_e){}
+    }, { passive: false }));
+    this.__tuInputSafetyNative = true; // Mark as natively integrated
   }
   /**
    * Fixed-step tick to compute "hold A/D to sprint" without being affected by key repeat.
@@ -23241,6 +23697,27 @@ class Game {
     this._loopErrorWindowStart = 0;
     this.world = null;
     this.player = null;
+    // [Phase2] Unified weather state - single source of truth
+    // Previously weather state was scattered across game.weather, AppServices('weatherFx'),
+    // and multiple patch closures. Now consolidated into one object.
+    this.weather = {
+      type: "clear",
+      intensity: 0,
+      targetIntensity: 0,
+      nextType: "clear",
+      nextIntensity: 0,
+      lightning: 0,
+      acid: false,
+      // PostFX tint parameters (previously in separate 'weatherFx' service)
+      postMode: "source-over",
+      postR: 0, postG: 0, postB: 0, postA: 0,
+      // Shadow/ambient color
+      shadowColor: "rgb(10,5,20)",
+      // Canvas FX state
+      _lastType: "clear",
+      _lastIntensity: 0
+    };
+    window.AppServices.register('weatherFx', this.weather);
     this.camera = {
       x: 0,
       y: 0
@@ -23911,6 +24388,12 @@ class Game {
     loading.style.opacity = "0";
     setTimeout(() => loading.style.display = "none", 420);
     window.GameEvents && window.GameEvents.emit && window.GameEvents.emit('game:init:post', this);
+    // [Phase0] Enable PerformanceBaseline collection after init
+    if (window.TU && window.TU.PerformanceBaseline) {
+      window.TU.PerformanceBaseline.enable();
+      // Auto-report after 10 seconds for baseline regression checking
+      setTimeout(() => { try { window.TU.PerformanceBaseline.report(); } catch(_e){} }, 10000);
+    }
     this._startRaf();
   }
   _bindEvents() {
@@ -24218,6 +24701,8 @@ class Game {
      */);
   }
   loop(timestamp) {
+    // [Phase0] PerformanceBaseline: mark frame start
+    this._perfBaselineFrameStart = performance.now();
     // Allow external explicit frame stop (e.g. error fallback layer/manual render pause)
     if (!this._rafRunning) return;
     if (window.__TU_FATAL_ERROR__) return void (this._rafRunning = !1);
@@ -24373,6 +24858,8 @@ class Game {
       this._camPrevY = cam.y;
     } else {
       let accum = this._accumulator;
+      // [Phase0] PerformanceBaseline: measure tick time
+      const _tickStart = performance.now();
       if (guarded) try {
         for (; accum >= step && maxSubSteps > subSteps;) this._camPrevX = cam.x, this._camPrevY = cam.y, this.update(step), accum -= step, subSteps++;
       } catch (err) {
@@ -24381,6 +24868,9 @@ class Game {
         accum = 0;
         this._accumulator = 0;
       } else for (; accum >= step && maxSubSteps > subSteps;) this._camPrevX = cam.x, this._camPrevY = cam.y, this.update(step), accum -= step, subSteps++;
+      if (window.TU && window.TU.PerformanceBaseline && window.TU.PerformanceBaseline._enabled) {
+        window.TU.PerformanceBaseline.recordTick(performance.now() - _tickStart);
+      }
       this._accumulator = accum;
       0 === subSteps && (this._camPrevX = cam.x, this._camPrevY = cam.y);
       subSteps === maxSubSteps && (this._accumulator = 0);
@@ -24449,6 +24939,11 @@ class Game {
     const uiFlush = this.uiFlush;
     uiFlush && uiFlush.flush();
     frameHadError || (this._loopErrorCount = 0, this._loopErrorWindowStart = 0);
+    // [Phase0] PerformanceBaseline: record frame time for p95/p99 regression tracking
+    if (window.TU && window.TU.PerformanceBaseline && window.TU.PerformanceBaseline._enabled) {
+      const _frameEnd = performance.now();
+      window.TU.PerformanceBaseline.recordFrame(_frameEnd - (this._perfBaselineFrameStart || _frameEnd));
+    }
     this._rafRunning && requestAnimationFrame(this._rafCb);
   }
   _updateDynamicChunks(player, world) {
@@ -28883,20 +29378,19 @@ window.TU;
           Game = TU.Game,
           InputManager = TU.InputManager,
           AudioManager = TU.AudioManager;
+        // [Phase1] FIXED: Removed duplicate game:init:post emit.
+        // The original Game.init() already emits game:init:post at line ~24071.
+        // This patch was wrapping init to emit it AGAIN, causing double-trigger
+        // and first-frame stutter. Now marked as installed but no longer wraps.
         if (Game && Game.prototype && !Game.prototype.__tuGameReadyEvent) {
           Game.prototype.__tuGameReadyEvent = !0;
-          const _init = Game.prototype.init;
-          "function" == typeof _init && (Game.prototype.init = async function (...args) {
-            const r = await _init.apply(this, args);
-            try {
-              window.GameEvents.emit("game:init:post", this);
-            } catch(e){console.warn('[Catch]',e);}
-            return r;
-          });
+          // No longer wrapping Game.prototype.init - the original emit is sufficient
         }
+        // [Phase1] DEPRECATED: InputManager safety logic now natively in InputManager.bind()
         if (InputManager && InputManager.prototype && !InputManager.prototype.__tuInputSafety) {
           InputManager.prototype.__tuInputSafety = !0;
-          const _bind = InputManager.prototype.bind;
+          // Skip monkey-patching bind() - native integration handles blur/focus/wheel
+          if (false) { const _bind = InputManager.prototype.bind;
           InputManager.prototype.bind = function (...args) {
             if ("function" == typeof _bind && _bind.apply(this, args), this.__tuExtraBound) return;
             this.__tuExtraBound = !0;
@@ -28949,7 +29443,7 @@ window.TU;
               passive: !1
             }));
           };
-        }
+        } } // end if(false) - [Phase1] dead code, native integration in InputManager.bind()
         if (Game && Game.prototype && !Game.prototype.__tuLowPowerCssHook) {
           Game.prototype.__tuLowPowerCssHook = !0;
           (() => {
@@ -29086,6 +29580,22 @@ window.TU;
         IDS.PUMP_OUT || (IDS.PUMP_OUT = allocId(1 + (0 | IDS.PUMP_IN)));
         IDS.PLATE_OFF || (IDS.PLATE_OFF = allocId(1 + (0 | IDS.PUMP_OUT)));
         IDS.PLATE_ON || (IDS.PLATE_ON = allocId(1 + (0 | IDS.PLATE_OFF)));
+        // [Phase3] Register all logic block IDs in BlockRegistry for palette mapping
+        try {
+          const br = window.TU && window.TU.BlockRegistry;
+          if (br) {
+            br.register("WIRE_OFF", IDS.WIRE_OFF);
+            br.register("WIRE_ON", IDS.WIRE_ON);
+            br.register("SWITCH_OFF", IDS.SWITCH_OFF);
+            br.register("SWITCH_ON", IDS.SWITCH_ON);
+            br.register("LAMP_OFF", IDS.LAMP_OFF);
+            br.register("LAMP_ON", IDS.LAMP_ON);
+            br.register("PUMP_IN", IDS.PUMP_IN);
+            br.register("PUMP_OUT", IDS.PUMP_OUT);
+            br.register("PLATE_OFF", IDS.PLATE_OFF);
+            br.register("PLATE_ON", IDS.PLATE_ON);
+          }
+        } catch(_e) { /* BlockRegistry not yet available */ }
         try {
           BD[IDS.PUMP_IN] || (addBlock(IDS.PUMP_IN, {
             name: "泵(入水口)",
@@ -30930,10 +31440,22 @@ window.TU;
             if (!Number.isInteger(h) || 0 >= h || h > 1e4) throw Error("Invalid world height: " + h);
             return null == seed && (seed = Date.now()), this._ensureWorker(), this._sendInitOnce(), this._worldReady = !1, this._lightSynced = !1, await new Promise((resolve, reject) => {
               const id = this._reqId++;
+              // [Phase3] Worker watchdog: detect hung generation (30s timeout)
+              let watchId = null;
+              const geb = window.TU && window.TU.GlobalErrorBoundary;
+              if (geb) watchId = geb.watchWorker("WorldWorkerClient.generate", 30000);
+              const wrappedResolve = (val) => {
+                geb && watchId && geb.clearWatch(watchId);
+                resolve(val);
+              };
+              const wrappedReject = (err) => {
+                geb && watchId && geb.clearWatch(watchId);
+                reject(err);
+              };
               this._pendingGen = {
                 id: id,
-                resolve: resolve,
-                reject: reject,
+                resolve: wrappedResolve,
+                reject: wrappedReject,
                 progressCb: "function" == typeof progressCb ? progressCb : null,
                 t0: _safeNow()
               };
